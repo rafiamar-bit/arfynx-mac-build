@@ -1,0 +1,148 @@
+# .github/workflows/build-mac.yml
+# Public build runner for ARFYNX DAW Bridge (macOS). This repo holds ONLY this file.
+# The app is checked out at build time from the PRIVATE repo rafiamar-bit/arfynx-daw-bridge-mac
+# with a read-only deploy key (secret MAC_REPO_DEPLOY_KEY). Every artifact is encrypted with
+# AES-256 (secret ARTIFACT_PASSPHRASE) before upload, so nothing readable is public.
+# Starts only by hand (Actions tab / API): no push, pull_request or fork triggers.
+name: Build macOS (signed + notarized)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or tag of the private Mac repo to build
+        required: true
+        default: release-3.4.0
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: rafiamar-bit/arfynx-daw-bridge-mac
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.MAC_REPO_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install build tools
+        run: bash test/ci-run.sh npm-install npm install --no-audit --no-fund
+
+      - name: Apply macOS patch to the app
+        run: bash test/ci-run.sh mac-patch node patches/mac-patch.js app
+
+      - name: Keep drag-and-drop working on Electron 32+
+        run: bash test/ci-run.sh drop-path-patch node patches/drop-path-patch.js app
+
+      - name: Conversion test with Node on macOS (before packaging)
+        run: bash test/ci-run.sh node-smoke node test/smoke.js app "$RUNNER_TEMP/node-smoke" > /dev/null
+
+      - name: Write the notarization API key
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          KEY="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY"
+          chmod 600 "$KEY"
+          echo "APPLE_API_KEY=$KEY" >> "$GITHUB_ENV"
+
+      - name: Build (signed + notarized)
+        env:
+          CSC_LINK: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash test/ci-run.sh build-signed npm run dist:mac
+
+      - name: Check signature and notarization
+        run: |
+          APP="$(ls -d release/mac-universal/*.app | head -1)"
+          codesign --verify --deep --strict "$APP"
+          codesign -dv --verbose=2 "$APP" 2>&1 | grep -E 'Authority|TeamIdentifier|flags'
+          xcrun stapler validate "$APP"
+          spctl -a -vvv -t exec "$APP"
+          DMG="$(ls release/*.dmg | head -1)"
+          xcrun stapler validate "$DMG" || echo "DMG itself not stapled (app inside is)"
+          lipo -archs "$APP/Contents/MacOS/ARFYNX DAW Bridge"
+
+      - name: Encrypt outputs
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/enc"
+          APP="$(find release -maxdepth 2 -name 'ARFYNX DAW Bridge.app' | head -1)"
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/app-bundle.zip"
+          for f in "$RUNNER_TEMP/app-bundle.zip" release/*.dmg release/*.zip; do
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_PASSPHRASE \
+              -in "$f" -out "$GITHUB_WORKSPACE/enc/$(basename "$f").enc"
+          done
+          ls -la "$GITHUB_WORKSPACE/enc"
+          shasum -a 256 release/*.dmg release/*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-bundle-enc
+          path: enc/app-bundle.zip.enc
+          retention-days: 3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-enc
+          path: |
+            enc/*.dmg.enc
+            enc/ARFYNX-*.zip.enc
+          retention-days: 7
+          if-no-files-found: error
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26, xcode-27, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: rafiamar-bit/arfynx-daw-bridge-mac
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.MAC_REPO_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-bundle-enc
+
+      - name: Decrypt and unpack app
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:ARTIFACT_PASSPHRASE -in app-bundle.zip.enc -out "$RUNNER_TEMP/app-bundle.zip"
+          ditto -x -k "$RUNNER_TEMP/app-bundle.zip" "$RUNNER_TEMP/app"
+
+      - name: Test packaged app
+        working-directory: src
+        run: bash test/ci-run.sh app-test bash test/mac-app-test.sh "$RUNNER_TEMP/app/ARFYNX DAW Bridge.app" "$RUNNER_TEMP/out" > "$RUNNER_TEMP/test.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/test.log"; exit 1; }
+
+      - name: Result
+        if: always()
+        run: tail -n 5 "$RUNNER_TEMP/test.log" || true
